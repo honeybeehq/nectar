@@ -423,15 +423,37 @@ describe("process ownership", () => {
 });
 
 describe("daemon pid file", () => {
-  it("refuses a second live daemon for the same NECTAR_HOME and releases on exit", async () => {
+  it("refuses a live nectard claim, replaces stale or foreign pidfiles, and releases on exit", async () => {
     const paths = getPaths(await tempDir("daemon-pid"));
-    await writeFile(path.join(paths.root, "nectard.pid"), `${process.ppid}\n`);
-    await expect(claimPidFile(paths)).rejects.toMatchObject({ code: "E_BUSY" });
-    await writeFile(path.join(paths.root, "nectard.pid"), "999999999\n");
-    const release = await claimPidFile(paths);
-    expect((await readFile(path.join(paths.root, "nectard.pid"), "utf8")).trim()).toBe(String(process.pid));
-    await release();
-    await expect(access(path.join(paths.root, "nectard.pid"))).rejects.toThrow();
+    const file = path.join(paths.root, "nectard.pid");
+    const sleeperDir = await tempDir("daemon-pid-sleeper");
+    const sleeper = spawnDetached("exec sleep 60", sleeperDir, { ...process.env }, path.join(sleeperDir, "log"));
+    try {
+      await writeFile(file, `${sleeper.pid}\n`);
+      const log = vi.fn();
+      let release = await claimPidFile(paths, log);
+      expect((await readFile(file, "utf8")).trim()).toBe(String(process.pid));
+      expect(log).toHaveBeenCalledWith(expect.objectContaining({ event: "stale_pidfile", previous: String(sleeper.pid) }));
+      await release();
+      await expect(access(file)).rejects.toThrow();
+
+      await mkdir(path.join(paths.root, "nectard.lock"), { recursive: true });
+      await writeFile(path.join(paths.root, "nectard.lock", "7"), `${JSON.stringify({ pid: sleeper.pid, start_time: sleeper.start_time })}\n`);
+      await writeFile(file, `${sleeper.pid}\n`);
+      await expect(claimPidFile(paths)).rejects.toMatchObject({ code: "E_BUSY" });
+      await writeFile(path.join(paths.root, "nectard.lock", "7"), `${JSON.stringify({ pid: sleeper.pid, start_time: "before-reboot" })}\n`);
+      release = await claimPidFile(paths);
+      expect((await readFile(path.join(paths.root, "nectard.lock", "8"), "utf8")).trim()).toContain(`"pid":${process.pid}`);
+      await expect(access(path.join(paths.root, "nectard.lock", "7"))).rejects.toThrow();
+      await release();
+
+      await writeFile(file, "not a pid\n");
+      release = await claimPidFile(paths);
+      expect((await readFile(file, "utf8")).trim()).toBe(String(process.pid));
+      await release();
+    } finally {
+      await stopProcessGroup(sleeper.pgid);
+    }
   });
 });
 

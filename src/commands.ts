@@ -168,6 +168,16 @@ export function readProcessIdentity(pid: number): { pgid: number; start_time: st
   }
 }
 
+export function readProcessCommand(pid: number): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 1) return undefined;
+  try {
+    if (process.platform === "linux") return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean).join(" ");
+    return execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 2_000, env: { ...process.env, LC_ALL: "C" } }).trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function legacyProcessIdentity(record: ProcessIdentity & { cmd: string }, worktree: string, earliest: number, daemonPid?: number): { start_time?: string; reason?: string } {
   try {
     const before = readProcessIdentity(record.pid);

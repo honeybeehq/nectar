@@ -1,8 +1,9 @@
 import os from "node:os";
 import { watch, type FSWatcher } from "node:fs";
 import path from "node:path";
-import { appendFile, open, readFile, unlink } from "node:fs/promises";
-import { pidAlive } from "./commands.js";
+import crypto from "node:crypto";
+import { appendFile, link, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
+import { pidAlive, readProcessCommand, readProcessIdentity } from "./commands.js";
 import { asNectarError, NectarError } from "./errors.js";
 import { givenUp, hasProbeableServe, probeLiveness } from "./liveness.js";
 import { rotateLog } from "./logs.js";
@@ -408,19 +409,99 @@ export async function runningDaemonPid(paths: NectarPaths): Promise<number | und
   return Number.isInteger(pid) && pid > 1 && pidAlive(pid) ? pid : undefined;
 }
 
-export async function claimPidFile(paths: NectarPaths): Promise<() => Promise<void>> {
-  const file = pidFile(paths);
-  const holder = await runningDaemonPid(paths);
-  if (holder !== undefined && holder !== process.pid) {
-    throw new NectarError("E_BUSY", `nectard is already running for ${paths.root} (pid ${holder})`);
+interface DaemonClaim {
+  pid: number;
+  start_time?: string;
+}
+
+function claimDir(paths: NectarPaths): string {
+  return path.join(paths.root, "nectard.lock");
+}
+
+function looksLikeNectard(pid: number): boolean {
+  const command = readProcessCommand(pid);
+  return command !== undefined && /nectar/i.test(command) && /\bdaemon run\b/.test(command);
+}
+
+function claimHeld(claim: DaemonClaim): boolean {
+  if (!pidAlive(claim.pid)) return false;
+  const identity = claim.start_time === undefined ? undefined : readProcessIdentity(claim.pid);
+  return identity === undefined ? looksLikeNectard(claim.pid) : identity.start_time === claim.start_time;
+}
+
+function parseClaim(content: string): DaemonClaim | undefined {
+  try {
+    const parsed = JSON.parse(content) as Partial<DaemonClaim>;
+    if (!Number.isInteger(parsed.pid) || (parsed.pid ?? 0) <= 1) return undefined;
+    return { pid: parsed.pid!, ...(typeof parsed.start_time === "string" ? { start_time: parsed.start_time } : {}) };
+  } catch {
+    return undefined;
   }
-  await unlink(file).catch(() => undefined);
+}
+
+async function exclusiveWrite(file: string, content: string): Promise<boolean> {
+  const temporary = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await writeTemporary(temporary, content);
+  try {
+    await link(temporary, file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
+  } finally {
+    await unlink(temporary).catch(() => undefined);
+  }
+}
+
+async function writeTemporary(file: string, content: string): Promise<void> {
   const handle = await open(file, "wx", 0o600);
-  await handle.writeFile(`${process.pid}\n`);
-  await handle.close();
-  return async () => {
-    if ((await runningDaemonPid(paths)) === process.pid) await unlink(file).catch(() => undefined);
-  };
+  try {
+    await handle.writeFile(content);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function claimPidFile(paths: NectarPaths, log: (event: Record<string, unknown>) => void = () => undefined): Promise<() => Promise<void>> {
+  const file = pidFile(paths);
+  const dir = claimDir(paths);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const startTime = readProcessIdentity(process.pid)?.start_time;
+  const self: DaemonClaim = { pid: process.pid, ...(startTime === undefined ? {} : { start_time: startTime }) };
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const generations = (await readdir(dir)).filter((name) => /^\d+$/.test(name)).map(Number).sort((a, b) => b - a);
+    const top = generations[0];
+    if (top === undefined) {
+      const legacy = Number((await readFile(file, "utf8").catch(() => "")).trim());
+      if (Number.isInteger(legacy) && legacy > 1 && legacy !== process.pid && pidAlive(legacy) && looksLikeNectard(legacy)) {
+        throw new NectarError("E_BUSY", `nectard is already running for ${paths.root} (pid ${legacy})`);
+      }
+    } else {
+      const content = await readFile(path.join(dir, String(top)), "utf8").catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? undefined : ""));
+      if (content === undefined) continue;
+      const claim = parseClaim(content);
+      if (claim !== undefined && claim.pid !== process.pid && claimHeld(claim)) {
+        throw new NectarError("E_BUSY", `nectard is already running for ${paths.root} (pid ${claim.pid})`);
+      }
+    }
+    const generation = (top ?? 0) + 1;
+    const mine = path.join(dir, String(generation));
+    if (!(await exclusiveWrite(mine, `${JSON.stringify(self)}\n`))) continue;
+    await Promise.all(generations.map((name) => unlink(path.join(dir, String(name))).catch(() => undefined)));
+    const previous = (await readFile(file, "utf8").catch(() => undefined))?.trim();
+    const temporary = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    await writeTemporary(temporary, `${process.pid}\n`);
+    await rename(temporary, file);
+    if (previous !== undefined && previous !== String(process.pid)) {
+      log({ event: "stale_pidfile", previous: previous.slice(0, 64), replaced_with: process.pid });
+    }
+    return async () => {
+      await unlink(mine).catch(() => undefined);
+      if ((await runningDaemonPid(paths)) === process.pid) await unlink(file).catch(() => undefined);
+    };
+  }
+  throw new NectarError("E_BUSY", `Another nectard is starting for ${paths.root}; retry shortly`);
 }
 
 export function daemonLogger(paths: NectarPaths, maxBytes: number, echo: (line: string) => void): (event: Record<string, unknown>) => void {

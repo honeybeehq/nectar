@@ -341,8 +341,8 @@ daemon
       const service = new NectarService();
       await service.store.init();
       const config = await service.store.readConfig();
-      const release = await claimPidFile(service.paths);
       const log = daemonLogger(service.paths, config.log_max_bytes, (line) => process.stdout.write(line));
+      const release = await claimPidFile(service.paths, log);
       traceTailscale(log, { all: debugEnabled() });
       setDiscoveryMode("service");
       const supervisor = new Supervisor(service, { intervalMs, gcIntervalMs, log, front: true, touchEveryMs: Math.min(5 * 60_000, config.idle_stop_ms / 4) });

@@ -12,7 +12,7 @@ import type { ListenerState } from "./remote.js";
 import type { Publisher } from "./types.js";
 
 export const CONTROL_API = 1;
-export const CONTROL_OPS = ["publish", "ls", "show", "resolve", "touch", "stop", "rm", "expose", "unexpose"] as const;
+export const CONTROL_OPS = ["publish", "ls", "show", "resolve", "touch", "stop", "rm", "unpublish", "expose", "unexpose"] as const;
 export type ControlOp = (typeof CONTROL_OPS)[number];
 
 export const DAEMON_HINT = "nectar daemon install";
@@ -64,12 +64,13 @@ const ARG_SPECS: Record<ControlOp, { spec: ArgSpec; required: string[] }> = {
     spec: { path: "string", mode: "string", branch: "string", ttl: "string", worktree: "string", packet: "string", verify: "boolean", name: "string", dry_run: "boolean", fresh: "boolean", host: "string", local: "boolean", public: "boolean" },
     required: ["path"],
   },
-  ls: { spec: { mode: "string", status: "string", host: "string" }, required: [] },
+  ls: { spec: { mode: "string", status: "string", host: "string", size: "boolean" }, required: [] },
   show: { spec: { target: "string" }, required: ["target"] },
   resolve: { spec: { target: "string" }, required: ["target"] },
   touch: { spec: { target: "string", ttl: "string" }, required: ["target"] },
   stop: { spec: { env: "string" }, required: ["env"] },
   rm: { spec: { env: "string", force: "boolean", detach: "boolean" }, required: ["env"] },
+  unpublish: { spec: { target: "string" }, required: ["target"] },
   expose: {
     spec: { env: "string", to: "string", gate: "string", password: "string", public: "boolean", ttl: "string", expose_interactive: "boolean", rotate: "boolean" },
     required: ["env"],
@@ -179,7 +180,7 @@ async function dispatch(op: ControlOp, args: Record<string, string | boolean>, c
       return { ...(await service.publish(Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)))), via: "nectard" };
     }
     case "ls":
-      return service.list(Object.fromEntries(Object.entries({ mode: text("mode"), status: text("status"), host: text("host") }).filter(([, value]) => value !== undefined)));
+      return service.list(Object.fromEntries(Object.entries({ mode: text("mode"), status: text("status"), host: text("host"), size: flag("size") }).filter(([, value]) => value !== undefined)));
     case "show":
       return service.show(target);
     case "resolve":
@@ -190,6 +191,8 @@ async function dispatch(op: ControlOp, args: Record<string, string | boolean>, c
       return service.stop(target);
     case "rm":
       return service.remove(target, flag("force") ?? false, flag("detach") ?? false);
+    case "unpublish":
+      return service.unpublish(target);
     case "expose": {
       const gate = text("gate");
       if (gate !== undefined && gate !== "password" && gate !== "none") throw new NectarError("E_USAGE", "gate must be 'password' or 'none'");

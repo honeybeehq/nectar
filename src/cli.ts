@@ -17,7 +17,7 @@ import { remoteStatus, startRemoteListener } from "./remote.js";
 
 const argv = process.argv.slice(2);
 const jsonRequested = argv.includes("--json");
-const knownCommands = ["publish", "ls", "show", "open", "resolve", "touch", "stop", "rm", "gc", "doctor", "expose", "unexpose", "daemon", "pool"];
+const knownCommands = ["publish", "ls", "show", "open", "resolve", "touch", "stop", "rm", "unpublish", "gc", "doctor", "expose", "unexpose", "daemon", "pool"];
 const requestedCommand = argv.find((arg) => knownCommands.includes(arg)) ?? "nectar";
 
 function output(value: unknown, json: boolean): void {
@@ -164,7 +164,8 @@ program
   .option("--mode <mode>")
   .option("--status <status>")
   .option("--host <node>", "list another node's environments over the tailnet")
-  .action(async (options: { mode?: string; status?: string; host?: string }) =>
+  .option("--size", "add each env's disk use (size_bytes, largest first) and the total")
+  .action(async (options: { mode?: string; status?: string; host?: string; size?: boolean }) =>
     execute("ls", async () => routed("ls", options, async (service) => service.list(options), options.host !== undefined)),
   );
 
@@ -214,6 +215,13 @@ program
   .option("--detach", "retire the record and routes without signalling any process")
   .action(async (input: string, options: { force?: boolean; detach?: boolean }) =>
     execute("rm", async () => routed("rm", { env: input, force: options.force, detach: options.detach }, async (service) => service.remove(input, options.force ?? false, options.detach ?? false), isRef(input))),
+  );
+
+program
+  .command("unpublish <env-ref-or-url>")
+  .description("retire one published packet: stop it, delete its files, and free its URL (publisher only, idempotent)")
+  .action(async (input: string) =>
+    execute("unpublish", async () => routed("unpublish", { target: input }, async (service) => service.unpublish(input), isRef(input) || /^https?:\/\//i.test(input))),
   );
 
 program

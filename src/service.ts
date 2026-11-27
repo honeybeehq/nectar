@@ -111,7 +111,7 @@ import {
   type ServeOutcome,
 } from "./tailscale.js";
 import { createTestpackZip, currentPlatform, extractAndLaunch, extractTestpack, extractVerified, fetchVerified, fileSize, pathExists, readAndValidateManifest, sha256, writeManifest } from "./testpack.js";
-import { trashPaths } from "./files.js";
+import { deletePaths, diskBytes, trashPaths } from "./files.js";
 import { givenUp, hasProbeableServe, holdsRuntime, portAnswers, probeLiveness } from "./liveness.js";
 import {
   classifyServeEntry,
@@ -240,6 +240,42 @@ function meshWarning(outcome: ServeOutcome | undefined, fallback: string, offlin
 function movedWarning(previous: number | undefined, tailnetPort: number): string[] {
   if (previous === undefined) return [];
   return [`tailscale serve :${previous} now holds an entry Nectar did not create; left it alone and moved this env to :${tailnetPort}, so its mesh URL changed`];
+}
+
+function claimOf(publisher: Publisher): { node: string | null; session: string | null } {
+  return { node: publisher.node ?? null, session: publisher.hive_session ?? publisher.hive_bee ?? null };
+}
+
+function claimRefusal(owner: Publisher, caller: Publisher): string | undefined {
+  const recorded = claimOf(owner);
+  const claimed = claimOf(caller);
+  if (recorded.node === claimed.node && recorded.session === claimed.session) return undefined;
+  const who = [recorded.session === null ? "no Honeybee session" : `session ${recorded.session}`, recorded.node === null ? "on this host" : `from node ${owner.node_name ?? recorded.node}`];
+  return who.join(" ");
+}
+
+function recordUrls(record: EnvRecord): string[] {
+  return [record.urls.mesh, record.urls.local, record.urls.public, record.testpack?.url].filter((url): url is string => typeof url === "string" && url !== "");
+}
+
+function urlCovers(known: string, url: URL): boolean {
+  let base: URL;
+  try {
+    base = new URL(known);
+  } catch {
+    return false;
+  }
+  if (base.origin !== url.origin) return false;
+  const prefix = base.pathname.endsWith("/") ? base.pathname : `${base.pathname}/`;
+  return url.pathname === base.pathname || url.pathname.startsWith(prefix) || base.pathname === "/";
+}
+
+async function envDiskBytes(paths: NectarPaths, record: EnvRecord): Promise<number> {
+  const targets = [path.join(paths.packs, record.name), path.join(paths.evidence, record.name), path.join(paths.logs, record.name)];
+  if (!record.borrowed_worktree) targets.push(record.worktree);
+  let total = 0;
+  for (const target of targets) total += await diskBytes(target);
+  return total;
 }
 
 function packetFieldsFor(mode: Mode, ref: string, urls: EnvUrls, publicUrl: string | null): PacketFields {
@@ -2840,10 +2876,10 @@ export class NectarService {
     record.failure = { code, message, failed_at: new Date().toISOString(), log_tail: await logTail(this.paths, record.name) };
   }
 
-  async list(options: { mode?: string; status?: string; host?: string } = {}): Promise<Record<string, unknown>> {
+  async list(options: { mode?: string; status?: string; host?: string; size?: boolean } = {}): Promise<Record<string, unknown>> {
     if (options.host !== undefined && !(await this.isLocalHost(options.host))) {
-      const filters = { mode: options.mode, status: options.status };
-      const flags = [...(options.mode === undefined ? [] : ["--mode", options.mode]), ...(options.status === undefined ? [] : ["--status", options.status])];
+      const filters = { mode: options.mode, status: options.status, ...(options.size === true ? { size: true } : {}) };
+      const flags = [...(options.mode === undefined ? [] : ["--mode", options.mode]), ...(options.status === undefined ? [] : ["--status", options.status]), ...(options.size === true ? ["--size"] : [])];
       return this.remote(options.host, "ls", Object.fromEntries(Object.entries(filters).filter(([, value]) => value !== undefined)), ["ls", ...flags, "--json"]);
     }
     await this.clearDeadPublishing();
@@ -2862,7 +2898,11 @@ export class NectarService {
         liveness: record.liveness ?? null,
         failure: record.failure?.code ?? null,
       }));
-    return { envs };
+    if (options.size !== true) return { envs };
+    const byName = new Map(refreshed.map((record) => [record.name, record]));
+    const sized = await Promise.all(envs.map(async (env) => ({ ...env, size_bytes: await envDiskBytes(this.paths, byName.get(env.name)!) })));
+    sized.sort((a, b) => b.size_bytes - a.size_bytes);
+    return { envs: sized, total_bytes: sized.reduce((sum, env) => sum + env.size_bytes, 0) };
   }
 
   async show(input: string): Promise<Record<string, unknown>> {
@@ -3407,6 +3447,65 @@ export class NectarService {
       await this.releaseInbox(record);
       return { env: record.name, removed: true, forced: force, borrowed_worktree_preserved: record.borrowed_worktree };
     });
+  }
+
+  async unpublish(input: string, options: { operator?: boolean } = {}): Promise<Record<string, unknown>> {
+    if (isRef(input)) {
+      const parsed = parseRef(input);
+      if (!(await this.isLocalHost(parsed.host))) return this.unpublishRemote(parsed.host, parsed.env);
+      input = parsed.env;
+    }
+    let name: string | undefined;
+    let token: string | undefined;
+    if (/^https?:\/\//i.test(input)) {
+      let url: URL;
+      try {
+        url = new URL(input);
+      } catch {
+        throw new NectarError("E_USAGE", `'${input}' is not a valid URL`);
+      }
+      if (!(await this.isLocalHost(url.hostname))) return this.unpublishRemote(url.hostname, url.href);
+      const staticMatch = /^\/s\/([a-z0-9-]+)\/([a-f0-9]{32})(?:\/|$)/.exec(url.pathname);
+      if (staticMatch !== null) {
+        name = staticMatch[1]!;
+        token = staticMatch[2]!;
+      } else {
+        name = (await this.store.listEnvs()).find((record) => recordUrls(record).some((known) => urlCovers(known, url)))?.name;
+        if (name === undefined) return { target: input, env: null, unpublished: true, already: true, freed_bytes: 0 };
+      }
+    } else name = input;
+    this.assertWritable("unpublish");
+    const env = validateEnvName(name);
+    return this.store.withLock(env, async () => {
+      const record = await this.store.maybeEnv(env);
+      if (record === undefined || (token !== undefined && record.static_route !== token)) return { env, unpublished: true, already: true, freed_bytes: 0 };
+      const refusal = options.operator === true ? undefined : claimRefusal(record.publisher, this.publisher ?? currentPublisher());
+      if (refusal !== undefined) {
+        throw new NectarError("E_FORBIDDEN", `${env} was published by ${refusal}; only its publisher may unpublish it`, {
+          rule: "not_publisher",
+          hint: "Ask its publisher to unpublish it, or have this machine's user run nectar rm --force",
+        });
+      }
+      const targets = [path.join(this.paths.packs, env), path.join(this.paths.evidence, env), path.join(this.paths.logs, env)];
+      if (!record.borrowed_worktree) targets.push(record.worktree);
+      let freed = 0;
+      for (const target of targets) freed += await diskBytes(target);
+      await this.stopRuntime(record);
+      await this.releaseSim(record);
+      await this.releaseDeps(record);
+      await this.tearDownExposure(record).catch(() => undefined);
+      await this.store.deleteEnvFile(env);
+      await deletePaths(targets, this.paths.root);
+      if (!record.borrowed_worktree) await runGit(["worktree", "prune"], record.repo).catch(() => undefined);
+      await this.releaseInbox(record);
+      return { env, unpublished: true, already: false, freed_bytes: freed, urls: recordUrls(record), borrowed_worktree_preserved: record.borrowed_worktree };
+    });
+  }
+
+  private async unpublishRemote(host: string, target: string): Promise<Record<string, unknown>> {
+    const result = await this.remote(host, "unpublish", { target }, ["unpublish", target, "--json"]);
+    if (this.readOnly === undefined && typeof result.env === "string") await this.forgetPlacement(host, result.env);
+    return result;
   }
 
   private async releaseInbox(record: EnvRecord): Promise<void> {

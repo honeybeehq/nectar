@@ -13,7 +13,7 @@ import { errorEnvelope, successEnvelope, type ErrorEnvelope, type SuccessEnvelop
 import { asNectarError, isErrorCode, NectarError } from "./errors.js";
 import { commitTree } from "./git.js";
 import type { NectarPaths } from "./paths.js";
-import { validateEnvName } from "./refs.js";
+import { isRef, validateEnvName } from "./refs.js";
 import { NectarService } from "./service.js";
 import { StateStore } from "./state.js";
 import { daemonHello, type Hello } from "./control.js";
@@ -23,7 +23,7 @@ import type { DepRecord, EnvRecord, MachineConfig, Publisher, RemoteConfig } fro
 
 export const REMOTE_API = 1;
 export const REMOTE_PORT = 8441;
-export const REMOTE_OPS = ["publish", "ls", "show", "resolve", "touch", "stop", "rm"] as const;
+export const REMOTE_OPS = ["publish", "ls", "show", "resolve", "touch", "stop", "rm", "unpublish"] as const;
 export type RemoteOp = (typeof REMOTE_OPS)[number];
 export const REMOTE_INSTALL_HINT = "nectar daemon install --remote";
 export const MAX_ARCHIVE_BYTES = 256 * 1024 * 1024;
@@ -156,12 +156,13 @@ const ARG_SPECS: Record<RemoteOp, { spec: ArgSpec; required: string[] }> = {
     },
     required: ["kind", "source", "dir", "branch"],
   },
-  ls: { spec: { mode: "string", status: "string" }, required: [] },
+  ls: { spec: { mode: "string", status: "string", size: "boolean" }, required: [] },
   show: { spec: { target: "string" }, required: ["target"] },
   resolve: { spec: { target: "string" }, required: ["target"] },
   touch: { spec: { target: "string", ttl: "string" }, required: ["target"] },
   stop: { spec: { env: "string" }, required: ["env"] },
   rm: { spec: { env: "string", force: "boolean", detach: "boolean" }, required: ["env"] },
+  unpublish: { spec: { target: "string" }, required: ["target"] },
 };
 
 function checkArgs(op: RemoteOp, args: unknown): Record<string, string | boolean> {
@@ -357,8 +358,9 @@ export function peerView(op: RemoteOp, result: unknown, root: string): unknown {
     case "ls":
       return {
         envs: (Array.isArray(result.envs) ? result.envs : []).map((env: object) =>
-          pick(env, ["name", "mode", "status", "mesh_url", "expires_at", "expires_in", "liveness", "failure"]),
+          pick(env, ["name", "mode", "status", "mesh_url", "expires_at", "expires_in", "liveness", "failure", "size_bytes"]),
         ),
+        ...pick(result, ["total_bytes"]),
       };
     case "show": {
       const record = result.env as EnvRecord;
@@ -427,7 +429,7 @@ async function remoteDispatch(
     case "publish":
       return receive(request, args, caller, paths, service);
     case "ls":
-      return service.list(Object.fromEntries(Object.entries({ mode: text("mode"), status: text("status") }).filter(([, value]) => value !== undefined)));
+      return service.list(Object.fromEntries(Object.entries({ mode: text("mode"), status: text("status"), size: args.size === true ? true : undefined }).filter(([, value]) => value !== undefined)));
     case "show":
       return (await viewer()).show(target());
     case "resolve":
@@ -441,6 +443,11 @@ async function remoteDispatch(
     case "rm":
       await owns(service.store, target(), caller, true);
       return service.remove(target(), args.force === true, args.detach === true);
+    case "unpublish": {
+      const requested = text("target") ?? "";
+      if (isRef(requested)) throw new NectarError("E_USAGE", "nectar unpublish over the tailnet takes an env name or this node's URL, not a ref");
+      return service.unpublish(requested, { operator: caller.operator });
+    }
   }
 }
 

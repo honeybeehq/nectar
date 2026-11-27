@@ -201,8 +201,24 @@ instead.
 
 ## The CLI
 
-`publish` · `ls` · `show` · `open` · `resolve` · `touch` · `stop` · `rm` · `gc` ·
+`publish` · `ls [--size]` · `show` · `open` · `resolve` · `touch` · `stop` · `rm` · `unpublish` · `gc` ·
 `doctor` · `expose` / `unexpose` · `daemon install` / `uninstall` / `status` / `run`.
+
+## Retire one packet
+
+```
+nectar ls --size --json                       # each env's size_bytes, largest first, and total_bytes
+nectar unpublish <env | nectar://host/env | preview URL> --json
+```
+
+`unpublish` retires one published packet (a static site, testpack, or web/dev env): it stops
+what serves it, takes down any public exposure, deletes its files outright (not to the trash, so
+the disk is free at once), and its URL answers 404. Only its publisher may run it: the caller's
+Honeybee session claim and node must match the ones recorded at publish, the same unverified
+claims publish records; anyone else gets `E_FORBIDDEN` (`rule: not_publisher`). On another node,
+that node's owner may also unpublish. It is idempotent: a packet that is already gone returns
+`ok:true` with `already:true` and `freed_bytes:0`. `nectar rm` stays the machine user's tool for
+removing any env, and it moves files to the trash instead of deleting them.
 
 Everything speaks `--json` with one envelope — `{ ok, command, result | error }`, exit
 non-zero iff `ok:false` — so any harness already knows how to read it. Nectar is

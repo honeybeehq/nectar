@@ -1,6 +1,7 @@
 import path from "node:path";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { pidAlive, runCommand, stopProcessGroup } from "../src/commands.js";
@@ -466,6 +467,35 @@ describe("static sites", () => {
     expect(((await service.list()).envs as Array<{ name: string; status: string }>).find((item) => item.name === env)?.status).toBe(
       "serving",
     );
+  });
+
+  it("unpublishes one packet by URL for its publisher only, frees its files, and is idempotent", async () => {
+    const { service, state } = await harness();
+    const kept = await service.publish({ repo: await siteDir({ "index.html": "<h1>kept</h1>" }), name: "kept", ttl: "1h" });
+    const gone = await service.publish({ repo: await siteDir({ "index.html": "<h1>gone</h1>", "big.bin": "x".repeat(200_000) }), name: "gone", ttl: "1h" });
+    track(service, kept.env as string, gone.env as string);
+    const goneLocal = (gone.urls as { local: string }).local;
+    const keptLocal = (kept.urls as { local: string }).local;
+
+    const sized = await service.list({ size: true });
+    const rows = sized.envs as Array<{ name: string; size_bytes: number }>;
+    expect(rows[0]?.name).toBe(gone.env);
+    expect(rows[0]?.size_bytes).toBeGreaterThan(200_000);
+    expect(sized.total_bytes).toBe(rows.reduce((sum, row) => sum + row.size_bytes, 0));
+
+    const stranger = new NectarService(state, { publisher: { user: "tester", hive_session: "someone-else", via: "nectard" } });
+    await expect(stranger.unpublish((gone.packet_fields as { preview_url: string }).preview_url)).rejects.toMatchObject({ code: "E_FORBIDDEN", details: { rule: "not_publisher" } });
+    expect((await fetch(goneLocal)).status).toBe(200);
+
+    const removed = await service.unpublish((gone.packet_fields as { preview_url: string }).preview_url);
+    expect(removed).toMatchObject({ env: gone.env, unpublished: true, already: false });
+    expect(removed.freed_bytes).toBeGreaterThan(200_000);
+    expect(existsSync(path.join(state, "work", gone.env as string))).toBe(false);
+    expect((await fetch(goneLocal)).status).toBe(404);
+    expect(await fetch(keptLocal).then(async (response) => response.text())).toBe("<h1>kept</h1>");
+
+    expect(await service.unpublish((gone.packet_fields as { preview_url: string }).preview_url)).toMatchObject({ env: gone.env, already: true, freed_bytes: 0 });
+    expect(await service.unpublish(gone.env as string)).toMatchObject({ already: true });
   });
 
   it("detects static sites only where no recipe applies, and honours --mode static, --name, and single files", async () => {

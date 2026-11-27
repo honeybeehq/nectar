@@ -311,6 +311,7 @@ export interface ResolveResult {
   commit: string;
   current_commit: string | null;
   stale: boolean;
+  behind: number | null;
   is_self: boolean;
   urls: EnvUrls;
   testpack_url: string | null;

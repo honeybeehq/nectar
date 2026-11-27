@@ -127,6 +127,7 @@ describe("cli --json contract", () => {
           "creator",
           "current_commit",
           "stale",
+          "behind",
           "is_self",
           "urls",
           "testpack_url",

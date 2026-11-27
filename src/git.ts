@@ -241,6 +241,27 @@ export async function commitTree(repo: string, branch: string, message: string):
   await git(["-c", "user.name=nectar", "-c", "user.email=nectar@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "--no-verify", "-m", message], repo);
 }
 
+export async function commitsBehind(repo: string, branch: string, commit: string): Promise<number | null> {
+  if (branch === "" || branch.startsWith("-") || !/^[0-9a-f]{7,64}$/.test(commit)) return null;
+  const wanted = new Set([`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]);
+  const listed = await runGit(["for-each-ref", "--format=%(refname)%00%(objectname)", ...wanted], repo);
+  if (listed.exitCode !== 0) return null;
+  const tips = new Set(
+    listed.stdout
+      .split("\n")
+      .map((line) => line.split("\0"))
+      .filter(([ref, object]) => ref !== undefined && wanted.has(ref) && object !== undefined && object !== "")
+      .map(([, object]) => object as string),
+  );
+  if (tips.size === 0) return null;
+  const ahead = [...tips].filter((tip) => !tip.startsWith(commit));
+  if (ahead.length === 0) return 0;
+  const counted = await runGit(["rev-list", "--count", ...ahead, `^${commit}^{commit}`, "--"], repo);
+  if (counted.exitCode !== 0) return null;
+  const behind = Number(counted.stdout.trim());
+  return Number.isInteger(behind) ? behind : null;
+}
+
 export async function shortCommit(repo: string): Promise<string> {
   return git(["rev-parse", "--short=8", "HEAD"], repo);
 }

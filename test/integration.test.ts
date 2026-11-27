@@ -655,6 +655,30 @@ await writeFile(path.join(process.env.NECTAR_ENV_DIR, ".vite", "warmed.txt"), "w
 await writeFile(path.join(process.env.NECTAR_ENV_DIR, "out", "native.txt"), "native\\n");
 `;
 
+  it("reports a dev env stale once its branch moves past the published commit, and fresh after republish", async () => {
+    const { service } = await harness();
+    const repo = await initGitRepo({
+      "nectar.toml": devToml("fixture-behind"),
+      "dev.mjs": devProcess,
+      "warm.mjs": warmProcess,
+    });
+    const env = "fixture-behind--main--dev";
+    const published = await service.publish({ repo, mode: "dev", ttl: "1h" });
+    track(service, env);
+    expect(await service.resolve(env)).toMatchObject({ commit: published.commit, current_commit: published.commit, stale: false, behind: 0 });
+
+    for (const name of ["one.txt", "two.txt"]) {
+      await writeFile(path.join(repo, name), `${name}\n`);
+      expect((await runCommand("git", ["add", name], { cwd: repo })).exitCode).toBe(0);
+      expect((await runCommand("git", ["commit", "-m", `advance ${name}`], { cwd: repo })).exitCode).toBe(0);
+    }
+    expect(await service.resolve(env)).toMatchObject({ commit: published.commit, current_commit: published.commit, stale: true, behind: 2 });
+
+    const republished = await service.publish({ repo, mode: "dev", ttl: "1h" });
+    expect(republished.commit).not.toBe(published.commit);
+    expect(await service.resolve(env)).toMatchObject({ commit: republished.commit, stale: false, behind: 0 });
+  });
+
   it("publishes warm, verifies without leaking a process, reports staleness, opens with target/keep, and stops warm", async () => {
     const { service } = await harness();
     const repo = await initGitRepo({

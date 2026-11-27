@@ -27,6 +27,7 @@ import {
   uncommitted,
   sameRepository,
   shortCommit,
+  commitsBehind,
   sourceIdentity,
   type BranchSlot,
 } from "./git.js";
@@ -2904,13 +2905,14 @@ export class NectarService {
     return name.endsWith("--web") || name.endsWith("--desktop") || name.endsWith("--ios") || name.endsWith("--dev") || name.endsWith("--cli") || name.endsWith("--backend");
   }
 
-  private async commitState(record: EnvRecord): Promise<{ currentCommit: string | null; stale: boolean }> {
-    if (record.mode !== "dev") return { currentCommit: record.commit, stale: false };
+  private async commitState(record: EnvRecord): Promise<{ currentCommit: string | null; stale: boolean; behind: number | null }> {
+    const behind = await commitsBehind(record.repo, record.branch, record.commit).catch(() => null);
+    if (record.mode !== "dev") return { currentCommit: record.commit, stale: (behind ?? 0) > 0, behind };
     try {
       const currentCommit = await shortCommit(record.worktree);
-      return { currentCommit, stale: currentCommit !== record.commit };
+      return { currentCommit, stale: currentCommit !== record.commit || (behind ?? 0) > 0, behind };
     } catch {
-      return { currentCommit: null, stale: true };
+      return { currentCommit: null, stale: true, behind };
     }
   }
 
@@ -2961,6 +2963,7 @@ export class NectarService {
         commit: record.commit,
         current_commit: commitState.currentCommit,
         stale: commitState.stale,
+        behind: commitState.behind,
         is_self: isSelf,
         urls: record.urls,
         testpack_url: record.testpack?.url ?? null,

@@ -498,6 +498,42 @@ describe("static sites", () => {
     expect(await service.unpublish(gone.env as string)).toMatchObject({ already: true });
   });
 
+  it("lets this machine's operator unpublish an env whose publisher session is archived, never a live one's, and logs who retired it", async () => {
+    const { service, state } = await harness();
+    const orphan = await service.publish({ repo: await siteDir({ "index.html": "<h1>orphan</h1>" }), name: "orphan", ttl: "1h" });
+    track(service, orphan.env as string);
+    const operator = new NectarService(state, { publisher: { user: "tester", via: "nectard" } });
+    await expect(operator.unpublish(orphan.env as string)).rejects.toMatchObject({ code: "E_FORBIDDEN", details: { rule: "not_publisher" } });
+    const hiveDir = await tempDir("archived-hive");
+    await fakeExecutable(hiveDir, "hive", `echo '{"views":[{"bee":{"id":"fixture-active","lifecycle":"archived","archivedAt":1}}]}'`);
+    vi.stubEnv("PATH", `${hiveDir}${path.delimiter}${process.env.PATH ?? ""}`);
+    const bee = new NectarService(state, { publisher: { user: "tester", hive_session: "someone-else", via: "nectard" } });
+    await expect(bee.unpublish(orphan.env as string)).rejects.toMatchObject({ code: "E_FORBIDDEN" });
+    const retired = await operator.unpublish(orphan.env as string);
+    expect(retired).toMatchObject({ env: orphan.env, already: false, reason: "publisher_inactive", retired_by: { user: "tester", via: "nectard" } });
+    const log = (await readFile(path.join(state, "retired.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(log.at(-1)).toMatchObject({ env: orphan.env, reason: "publisher_inactive", publisher: { hive_bee: "fixture-active" }, retired_by: { user: "tester" } });
+  });
+
+  it("expires by TTL when the proof lookup does not resolve, while a waiting proof still keeps its env", async () => {
+    const { service, state } = await harness();
+    const stale = await service.publish({ repo: await siteDir({ "index.html": "<h1>stale</h1>" }), name: "stale", ttl: "1h" });
+    const held = await service.publish({ repo: await siteDir({ "index.html": "<h1>held</h1>" }), name: "held", ttl: "1h" });
+    track(service, stale.env as string, held.env as string);
+    for (const env of [stale.env, held.env] as string[]) {
+      const file = path.join(state, "envs", `${env}.json`);
+      const stored = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+      await writeFile(file, JSON.stringify({ ...stored, expires_at: new Date(Date.now() - 30 * 86_400_000).toISOString() }));
+    }
+    const lookupDir = await tempDir("proof-lookup");
+    vi.stubEnv("NECTAR_PROOF_LOOKUP", await fakeExecutable(lookupDir, "lookup", `input=$(cat); case "$input" in *held*) echo '{"state":"waiting"}';; *) exit 1;; esac`));
+    const report = await service.gc();
+    expect(report.transitions).toContainEqual({ env: stale.env, action: "reap" });
+    expect(report.skipped).toContainEqual({ env: held.env, reason: "proof waiting for Tormod; left alone" });
+    expect(existsSync(path.join(state, "envs", `${stale.env as string}.json`))).toBe(false);
+    expect(existsSync(path.join(state, "envs", `${held.env as string}.json`))).toBe(true);
+  });
+
   it("detects static sites only where no recipe applies, and honours --mode static, --name, and single files", async () => {
     const { service } = await harness();
     const repo = await initGitRepo({

@@ -62,7 +62,7 @@ try {
     const record=JSON.parse(await readFile(file,'utf8'));
     record.publisher.hive_bee='gone-fixture';
     record.owner_inactive_since=new Date(Date.now()-2*3600000).toISOString();
-    record.expires_at=new Date(Date.now()-30*86400000).toISOString();
+    record.expires_at=new Date(Date.now()+86400000).toISOString();
     await writeFile(file,JSON.stringify(record));
   }
   await cli('ls');
@@ -104,8 +104,16 @@ try {
     const kept=JSON.parse(await readFile(path.join(state,'envs',`${name}.json`),'utf8'));
     assert.match(await fetch(kept.urls.local).then(r=>r.text()),/T4 proof-aware/);
   }
+  for (const name of names.slice(1)) {
+    const expiring=path.join(state,'envs',`${name}.json`);
+    await writeFile(expiring,JSON.stringify({...JSON.parse(await readFile(expiring,'utf8')),expires_at:new Date(Date.now()-30*86400000).toISOString()}));
+  }
+  const ttl=await cli('gc');
+  assert.deepEqual(ttl.transitions,[{env:names[2],action:'reap'}]);
+  assert.ok(ttl.skipped.some(s=>s.env===names[1] && s.reason.includes('waiting')));
   const remaining=await cli('ls');
-  console.log('PASS: terminal reaped after 24h; waiting and failed lookup kept despite gone owner and expired TTL', JSON.stringify(remaining));
+  assert.deepEqual(remaining.envs.map(row=>row.name),[names[1]]);
+  console.log('PASS: terminal reaped after 24h; failed lookup kept within its TTL and reaped past it; waiting kept despite gone owner and expired TTL', JSON.stringify(remaining));
 } finally {
   for(const name of names) {
     try { await cli('rm',name,'--force'); } catch {}

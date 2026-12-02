@@ -3486,11 +3486,14 @@ export class NectarService {
     return this.store.withLock(env, async () => {
       const record = await this.store.maybeEnv(env);
       if (record === undefined || (token !== undefined && record.static_route !== token)) return { env, unpublished: true, already: true, freed_bytes: 0 };
-      const refusal = options.operator === true ? undefined : claimRefusal(record.publisher, this.publisher ?? currentPublisher());
-      if (refusal !== undefined) {
+      const caller: Publisher = this.publisher ?? currentPublisher();
+      const refusal = options.operator === true ? undefined : claimRefusal(record.publisher, caller);
+      const operatorCaller = claimOf(caller).session === null;
+      const retiredFor = refusal !== undefined && operatorCaller && claimOf(record.publisher).session !== null && (await ownerState(record)) === "inactive" ? "publisher_inactive" : undefined;
+      if (refusal !== undefined && retiredFor === undefined) {
         throw new NectarError("E_FORBIDDEN", `${env} was published by ${refusal}; only its publisher may unpublish it`, {
           rule: "not_publisher",
-          hint: "Ask its publisher to unpublish it, or have this machine's user run nectar rm --force",
+          hint: operatorCaller ? "Its publisher is still a live session or its state is unknown; ask it to unpublish, or run nectar rm --force" : "Ask its publisher to unpublish it, or have this machine's user run nectar unpublish once that session is archived",
         });
       }
       const targets = [path.join(this.paths.packs, env), path.join(this.paths.evidence, env), path.join(this.paths.logs, env)];
@@ -3505,7 +3508,9 @@ export class NectarService {
       await deletePaths(targets, this.paths.root);
       if (!record.borrowed_worktree) await runGit(["worktree", "prune"], record.repo).catch(() => undefined);
       await this.releaseInbox(record);
-      return { env, unpublished: true, already: false, freed_bytes: freed, urls: recordUrls(record), borrowed_worktree_preserved: record.borrowed_worktree };
+      const retiredBy = { user: caller.user, ...(caller.hive_bee === undefined ? {} : { hive_bee: caller.hive_bee }), ...(caller.hive_session === undefined ? {} : { hive_session: caller.hive_session }), ...(caller.via === undefined ? {} : { via: caller.via }), ...(options.operator === true ? { tailnet_operator: true } : {}) };
+      await appendFile(path.join(this.paths.root, "retired.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), event: "unpublish", env, publisher: record.publisher, retired_by: retiredBy, reason: retiredFor ?? (refusal === undefined ? "publisher" : "operator"), freed_bytes: freed })}\n`, { mode: 0o600 }).catch(() => undefined);
+      return { env, unpublished: true, already: false, freed_bytes: freed, urls: recordUrls(record), borrowed_worktree_preserved: record.borrowed_worktree, retired_by: retiredBy, ...(retiredFor === undefined ? {} : { reason: retiredFor }) };
     });
   }
 
@@ -3769,15 +3774,15 @@ export class NectarService {
     for (const snapshot of await this.store.listEnvs()) {
       if (protectedPreview(snapshot)) continue;
       const proof = await previewProofState(snapshot);
-      if (proof.state === "unknown" || proof.state === "waiting") {
-        if (!options.dryRun && proof.state === "waiting" && snapshot.proof_terminal_since !== undefined) {
+      if (proof.state === "waiting") {
+        if (!options.dryRun && snapshot.proof_terminal_since !== undefined) {
           await this.store.withLock(snapshot.name, async () => {
             const record = await this.store.readEnv(snapshot.name);
             delete record.proof_terminal_since;
             await this.store.writeEnv(record);
           }).catch(() => undefined);
         }
-        skipped.push({ env: snapshot.name, reason: proof.state === "waiting" ? "proof waiting for Tormod; left alone" : `proof lookup unresolved: ${proof.reason}; left alone` });
+        skipped.push({ env: snapshot.name, reason: "proof waiting for Tormod; left alone" });
         continue;
       }
       let owner: Awaited<ReturnType<typeof ownerState>> | undefined;
@@ -3805,6 +3810,10 @@ export class NectarService {
         return action === "idle-stop" && record.mode === "web" && !daemonRunning ? undefined : action;
       };
       const action = transition(snapshot);
+      if (proof.state === "unknown" && action === undefined) {
+        skipped.push({ env: snapshot.name, reason: `proof lookup unresolved: ${proof.reason}; only its TTL applies` });
+        continue;
+      }
       if (!options.dryRun && ((proof.state === "terminal" && snapshot.proof_terminal_since === undefined) || (proof.state === "unlinked" && snapshot.proof_terminal_since !== undefined) || (owner === "inactive" && snapshot.owner_inactive_since === undefined) || (owner === "active" && snapshot.owner_inactive_since !== undefined))) {
         try {
           await this.store.withLock(snapshot.name, async () => {
@@ -3834,7 +3843,7 @@ export class NectarService {
           const record = await this.store.readEnv(snapshot.name);
           if (record.published_at !== snapshot.published_at || record.publisher.hive_bee !== snapshot.publisher.hive_bee || record.publisher.hive_session !== snapshot.publisher.hive_session) return;
           const confirmed = await previewProofState(record);
-          if (confirmed.state !== proof.state) {
+          if (confirmed.state !== proof.state && (proof.state !== "unknown" || confirmed.state === "waiting")) {
             if (confirmed.state === "waiting" || confirmed.state === "unlinked") {
               delete record.proof_terminal_since;
               await this.store.writeEnv(record);

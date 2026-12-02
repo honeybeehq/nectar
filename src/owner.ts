@@ -14,13 +14,14 @@ export async function ownerState(record: EnvRecord): Promise<OwnerState> {
     if (remote && !/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(host)) return "unknown";
     const result = await runCommand(remote ? "tailscale" : "hive", remote ? ["ssh", host, "hive", "list", "--all", "--json"] : ["list", "--all", "--json"], { timeoutMs: 10_000 });
     if (result.exitCode !== 0) return "unknown";
-    const rows: unknown = JSON.parse(result.stdout);
-    if (!Array.isArray(rows) || rows.some((row: unknown) => typeof row !== "object" || row === null || !("id" in row) || typeof row.id !== "string")) return "unknown";
-    const row = (rows as Array<Record<string, unknown>>).find((row) => row.id === id);
+    const parsed: unknown = JSON.parse(result.stdout);
+    const listed = Array.isArray(parsed) ? parsed : typeof parsed === "object" && parsed !== null && "views" in parsed && Array.isArray(parsed.views) ? parsed.views.map((entry: unknown) => typeof entry === "object" && entry !== null && "bee" in entry ? entry.bee : entry) : undefined;
+    if (listed === undefined || listed.some((row: unknown) => typeof row !== "object" || row === null || !("id" in row) || typeof row.id !== "string")) return "unknown";
+    const row = (listed as Array<Record<string, unknown>>).find((row) => row.id === id);
     if (row === undefined) return "inactive";
     const view = typeof row.view === "object" && row.view !== null ? row.view as Record<string, unknown> : undefined;
     const lifecycle = row.lifecycle ?? view?.lifecycle;
-    if (row.archived === true || typeof row.archivedAt === "string" || typeof row.archived_at === "string" || row.status === "done" || row.state === "done" || lifecycle === "archived" || lifecycle === "done") return "inactive";
+    if (row.archived === true || typeof row.archivedAt === "string" || typeof row.archivedAt === "number" || typeof row.archived_at === "string" || row.status === "done" || row.state === "done" || lifecycle === "archived" || lifecycle === "done") return "inactive";
     if (lifecycle === "active" || ["active", "running", "idle", "booting", "stopped", "waiting"].includes(String(row.state ?? row.status))) return "active";
     return "unknown";
   } catch {

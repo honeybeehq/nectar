@@ -1912,12 +1912,14 @@ export class NectarService {
         reserved: reservedTailnet,
         ...(retained === undefined ? {} : { preferred: retained }),
       }).catch((error: unknown) => { const failure = asNectarError(error); throw new NectarError(failure.code, failure.message, { ...failure.details, capacity_resource: "tailnet" }); });
+      const startedAt = new Date().toISOString();
       const spawned = spawnCommand(upstreamPort);
       record.serve = {
         cmd: spawned.cmd,
         pid: spawned.pid,
         pgid: spawned.pgid,
         ...(spawned.start_time === undefined ? {} : { start_time: spawned.start_time }),
+        started_at: startedAt,
         upstream_port: upstreamPort,
         tailnet_port: tailnetPort,
         ...(proxyPort === undefined ? {} : { proxy_port: proxyPort }),
@@ -2060,15 +2062,20 @@ export class NectarService {
     await this.store.writeEnv(record);
   }
 
-  async idleStop(viewedAt: ReadonlyMap<string, number> = new Map()): Promise<void> {
+  async idleStop(viewedAt: ReadonlyMap<string, number> = new Map()): Promise<string[]> {
     const config = await this.store.readConfig();
+    const slept: string[] = [];
     for (const snapshot of await this.store.listEnvs()) {
       if (protectedPreview(snapshot) || gcTransition(snapshot, new Date(), config.idle_stop_ms) !== "idle-stop") continue;
       await this.store.withLock(snapshot.name, async () => {
         const record = await this.store.readEnv(snapshot.name);
-        if (!protectedPreview(record) && Date.now() - (viewedAt.get(record.name) ?? 0) >= config.idle_stop_ms && gcTransition(record, new Date(), config.idle_stop_ms) === "idle-stop") await this.sleepRuntime(record);
+        if (!protectedPreview(record) && Date.now() - (viewedAt.get(record.name) ?? 0) >= config.idle_stop_ms && gcTransition(record, new Date(), config.idle_stop_ms) === "idle-stop") {
+          await this.sleepRuntime(record);
+          if (record.status === "warm") slept.push(record.name);
+        }
       }).catch(() => undefined);
     }
+    return slept;
   }
 
   private async startWeb(

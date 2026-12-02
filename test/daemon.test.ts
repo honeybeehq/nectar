@@ -43,7 +43,7 @@ function fakeService(records: EnvRecord[]): {
     revive,
     giveUp,
     reassertMesh,
-    idleStop: () => Promise.resolve(),
+    idleStop: () => Promise.resolve([]),
     clearDeadPublishing: () => Promise.resolve(),
     gc,
   } as unknown as NectarService;
@@ -309,12 +309,48 @@ describe("supervisor against the real service", () => {
     expect(pidAlive(stranger.pid)).toBe(true);
     expect(await readFile(tailscaleLog, "utf8")).toContain(`serve --https=${before.serve?.tailnet_port} off`);
     await stopProcessGroup(stranger.pgid);
-    await afterBoot.sweep(true);
+    await new Supervisor(service, { bootTimeMs: Date.parse(blocked.failure?.failed_at ?? "") - 1_000, backoffBaseMs: 0 }).sweep(true);
     expect((await service.store.readEnv(published.env)).failure?.code).toBe("E_PORTS");
     await service.publish({ repo, ttl: "1h" });
     const republished = await service.store.readEnv(published.env);
     expect(republished.status).toBe("serving");
     expect(republished.urls.mesh).toBe(before.urls.mesh);
+  });
+
+  it("brings back an env abandoned for a held port before a reboot once that port is free", async () => {
+    const { service, repo } = await liveHarness();
+    const published = (await service.publish({ repo, ttl: "1h" })) as { env: string };
+    cleanups.push(async () => void (await service.stop(published.env)));
+    const before = await service.store.readEnv(published.env);
+    await stopProcessGroup(before.serve?.pgid ?? 0);
+    const stranger = await startStranger(before.serve?.upstream_port ?? 0);
+    cleanups.push(async () => stopProcessGroup(stranger.pgid));
+    await new Supervisor(service, { bootTimeMs: Date.now() + 1_000, backoffBaseMs: 0 }).sweep(false);
+    const blocked = await service.store.readEnv(published.env);
+    expect(blocked.failure?.code).toBe("E_PORTS");
+    const nextBoot = new Supervisor(service, { bootTimeMs: Date.parse(blocked.failure?.failed_at ?? "") + 1, backoffBaseMs: 0 });
+    await nextBoot.sweep(false);
+    expect((await service.store.readEnv(published.env)).status).toBe("crashed");
+    await stopProcessGroup(stranger.pgid);
+    await nextBoot.sweep(false);
+    const restored = await service.store.readEnv(published.env);
+    expect(restored.status).toBe("serving");
+    expect(restored.failure).toBeUndefined();
+    expect(pidAlive(restored.serve?.pid ?? 0)).toBe(true);
+  });
+
+  it("leaves a live serve it started alone when its record predates the boot", async () => {
+    const { service, repo } = await liveHarness();
+    const published = (await service.publish({ repo, ttl: "1h" })) as { env: string };
+    cleanups.push(async () => void (await service.stop(published.env)));
+    const before = await service.store.readEnv(published.env);
+    expect(before.serve?.started_at).toBeDefined();
+    const log: Record<string, unknown>[] = [];
+    await new Supervisor(service, { bootTimeMs: Date.now() + 1_000, backoffBaseMs: 0, log: (event) => log.push(event) }).sweep(false);
+    const after = await service.store.readEnv(published.env);
+    expect(after.status).toBe("serving");
+    expect(after.serve?.pid).toBe(before.serve?.pid);
+    expect(log.filter((event) => event.cause === "restore_after_boot")).toHaveLength(0);
   });
 
   it("does not re-point the mesh at a stranger answering on a dead env's port", async () => {

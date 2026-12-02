@@ -3,9 +3,10 @@ import { watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { appendFile, link, mkdir, open, readdir, readFile, rename, unlink } from "node:fs/promises";
-import { pidAlive, readProcessCommand, readProcessIdentity } from "./commands.js";
+import { groupAlive, ownershipRefusal, pidAlive, readProcessCommand, readProcessIdentity } from "./commands.js";
 import { asNectarError, NectarError } from "./errors.js";
 import { givenUp, hasProbeableServe, probeLiveness } from "./liveness.js";
+import { portAvailable } from "./ports.js";
 import { rotateLog } from "./logs.js";
 import type { NectarPaths } from "./paths.js";
 import { DEFAULT_TOUCH_EVERY_MS, EnvProxy, upstreamOf } from "./proxy.js";
@@ -32,6 +33,7 @@ export const DEFAULT_GC_INTERVAL_MS = 60 * 60_000;
 interface Watch {
   revives: number[];
   unhealthyStreak: number;
+  ownedPid?: number;
 }
 
 type SupervisedRecord = EnvRecord & { serve: ServeRecord };
@@ -255,7 +257,7 @@ export class Supervisor {
   private async cycle(): Promise<void> {
     await this.sweep(false);
     if (Date.now() - this.lastGcAt >= this.gcIntervalMs) await this.gc();
-    else await this.service.idleStop(this.hub?.views());
+    else for (const name of await this.service.idleStop(this.hub?.views())) this.log({ event: "idle_stop", env: name });
   }
 
   async sweep(restore: boolean): Promise<void> {
@@ -294,17 +296,21 @@ export class Supervisor {
 
   private async inspect(record: EnvRecord, restore: boolean, nowMs: number): Promise<void> {
     if (record.status === "warm" && record.mode === "web" && record.serve !== undefined && (restore || this.pendingMesh.has(record.name))) await this.reassertMesh(record as SupervisedRecord);
+    if (await this.portFreedSinceBoot(record, nowMs)) {
+      await this.revive(record as SupervisedRecord, false, "port_freed_after_boot");
+      return;
+    }
     if (!supervised(record, nowMs)) {
       this.watches.delete(record.name);
       if (record.status !== "warm") this.pendingMesh.delete(record.name);
       return;
     }
-    if (Date.parse(record.serve.started_at ?? record.published_at) < this.bootTimeMs) {
+    const watch = this.watchFor(record.name);
+    if (Date.parse(record.serve.started_at ?? record.published_at) < this.bootTimeMs && !this.ownsLiveServe(record.serve, watch)) {
       await this.revive(record, false, "restore_after_boot");
       return;
     }
     const liveness = await this.probe(record.serve);
-    const watch = this.watchFor(record.name);
     if (liveness.state === "serving" && !liveness.pid_alive) {
       const message = `Upstream port ${record.serve.upstream_port} answers but the process Nectar started is gone; another process holds it`;
       if (await this.service.giveUp(record.name, record.serve.pid, "E_PORTS", message)) {
@@ -324,6 +330,25 @@ export class Supervisor {
       return;
     }
     await this.revive(record, false, liveness.reason);
+  }
+
+  private ownsLiveServe(serve: ServeRecord, watch: Watch): boolean {
+    if (watch.ownedPid === serve.pid) return true;
+    if (!groupAlive(serve.pgid) || ownershipRefusal(serve) !== undefined) return false;
+    watch.ownedPid = serve.pid;
+    return true;
+  }
+
+  private async portFreedSinceBoot(record: EnvRecord, nowMs: number): Promise<boolean> {
+    return (
+      record.mode === "web" &&
+      record.status === "crashed" &&
+      record.failure?.code === "E_PORTS" &&
+      Date.parse(record.failure.failed_at) < this.bootTimeMs &&
+      record.serve?.upstream_port !== undefined &&
+      Date.parse(record.expires_at) > nowMs &&
+      (await portAvailable(record.serve.upstream_port))
+    );
   }
 
   private forget(name: string): void {

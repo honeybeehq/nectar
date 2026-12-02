@@ -527,7 +527,7 @@ describe("static sites", () => {
     expect(await operator.unpublish(broken.env as string)).toMatchObject({ env: broken.env, already: false, reason: "worktree_missing" });
   });
 
-  it("past its TTL, keeps an active publisher's env, reaps an archived one's, and reaps an unresolved one only 30 days on", async () => {
+  it("past its TTL, keeps an active or unresolved publisher's env and reaps an archived one's", async () => {
     const { service, state } = await harness();
     const publish = async (name: string, bee: string) => {
       vi.stubEnv("HIVE_BEE", bee);
@@ -555,13 +555,10 @@ describe("static sites", () => {
     vi.stubEnv("PATH", `${fakes}${path.delimiter}${process.env.PATH ?? ""}`);
     vi.stubEnv("NECTAR_PROOF_LOOKUP", await fakeExecutable(fakes, "lookup", `input=$(cat); case "$input" in *held*) echo '{"state":"waiting"}';; *) exit 1;; esac`));
     const dry = await service.gc({ dryRun: true });
-    expect(dry.transitions).toEqual(expect.arrayContaining([{ env: archived, action: "reap" }, { env: unresolved, action: "reap" }]));
-    expect(dry.transitions.map((row) => row.env)).not.toContain(active);
-    expect(dry.transitions.map((row) => row.env)).not.toContain(recent);
+    expect(dry.transitions).toEqual([{ env: archived, action: "reap" }]);
     await service.gc();
     expect(existsSync(path.join(state, "envs", `${archived}.json`))).toBe(false);
-    expect(existsSync(path.join(state, "envs", `${unresolved}.json`))).toBe(false);
-    for (const kept of [active, recent, held]) expect(existsSync(path.join(state, "envs", `${kept}.json`))).toBe(true);
+    for (const kept of [active, unresolved, recent, held]) expect(existsSync(path.join(state, "envs", `${kept}.json`))).toBe(true);
   });
 
   it("detects static sites only where no recipe applies, and honours --mode static, --name, and single files", async () => {

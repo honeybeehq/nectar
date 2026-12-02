@@ -242,8 +242,6 @@ function movedWarning(previous: number | undefined, tailnetPort: number): string
   return [`tailscale serve :${previous} now holds an entry Nectar did not create; left it alone and moved this env to :${tailnetPort}, so its mesh URL changed`];
 }
 
-const ABANDONED_PAST_TTL_MS = 30 * 24 * 60 * 60_000;
-
 function sleepable(record: EnvRecord): boolean {
   return record.status === "serving" && (record.mode === "dev" || (record.mode === "web" && record.serve?.proxy_port !== undefined && !record.serve.cmd.includes("static-server.js")));
 }
@@ -3804,7 +3802,6 @@ export class NectarService {
       const pastTtl = (action: GcTransition | undefined, record: EnvRecord): GcTransition | undefined => {
         if (action === undefined || action === "idle-stop" || !hasOwnerIdentity(record)) return action;
         if (ttlOwner === "inactive") return action;
-        if (ttlOwner === "unknown" && proof.state === "unknown" && now.getTime() - Date.parse(record.expires_at) >= ABANDONED_PAST_TTL_MS) return "reap";
         return sleepable(record) ? "idle-stop" : undefined;
       };
       const transition = (record: EnvRecord): GcTransition | undefined => {

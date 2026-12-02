@@ -61,6 +61,7 @@ try {
     const file=path.join(state,'envs',`${result.env}.json`);
     const record=JSON.parse(await readFile(file,'utf8'));
     record.publisher.hive_bee='gone-fixture';
+    record.publisher.hive_session='00000000-dead-4bee-8000-000000000000';
     record.owner_inactive_since=new Date(Date.now()-2*3600000).toISOString();
     record.expires_at=new Date(Date.now()+86400000).toISOString();
     await writeFile(file,JSON.stringify(record));

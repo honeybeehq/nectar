@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { pidAlive, runCommand, stopProcessGroup } from "../src/commands.js";
 import { NectarService } from "../src/service.js";
 import { extractTestpack } from "../src/testpack.js";
-import { fakeActiveOwner, fakeExecutable, fakeServiceManager, fakeTailscale, initGitRepo, record, statefulTailscale, tempDir } from "./helpers.js";
+import { archiveFixtureOwner, fakeActiveOwner, fakeExecutable, fakeServiceManager, fakeTailscale, initGitRepo, record, statefulTailscale, tempDir } from "./helpers.js";
 
 const services: Array<{ service: NectarService; envs: string[] }> = [];
 
@@ -515,23 +515,53 @@ describe("static sites", () => {
     expect(log.at(-1)).toMatchObject({ env: orphan.env, reason: "publisher_inactive", publisher: { hive_bee: "fixture-active" }, retired_by: { user: "tester" } });
   });
 
-  it("expires by TTL when the proof lookup does not resolve, while a waiting proof still keeps its env", async () => {
+  it("lets the operator unpublish a live publisher's env only once its files are gone", async () => {
     const { service, state } = await harness();
-    const stale = await service.publish({ repo: await siteDir({ "index.html": "<h1>stale</h1>" }), name: "stale", ttl: "1h" });
-    const held = await service.publish({ repo: await siteDir({ "index.html": "<h1>held</h1>" }), name: "held", ttl: "1h" });
-    track(service, stale.env as string, held.env as string);
-    for (const env of [stale.env, held.env] as string[]) {
+    const broken = await service.publish({ repo: await siteDir({ "index.html": "<h1>broken</h1>" }), name: "broken", ttl: "1h" });
+    track(service, broken.env as string);
+    const operator = new NectarService(state, { publisher: { user: "tester", via: "nectard" } });
+    await expect(operator.unpublish(broken.env as string)).rejects.toMatchObject({ code: "E_FORBIDDEN" });
+    await rm((await service.store.readEnv(broken.env as string)).worktree, { recursive: true, force: true });
+    const bee = new NectarService(state, { publisher: { user: "tester", hive_session: "someone-else", via: "nectard" } });
+    await expect(bee.unpublish(broken.env as string)).rejects.toMatchObject({ code: "E_FORBIDDEN" });
+    expect(await operator.unpublish(broken.env as string)).toMatchObject({ env: broken.env, already: false, reason: "worktree_missing" });
+  });
+
+  it("past its TTL, keeps an active publisher's env, reaps an archived one's, and reaps an unresolved one only 30 days on", async () => {
+    const { service, state } = await harness();
+    const publish = async (name: string, bee: string) => {
+      vi.stubEnv("HIVE_BEE", bee);
+      const published = await service.publish({ repo: await siteDir({ "index.html": `<h1>${name}</h1>` }), name, ttl: "1h" });
+      track(service, published.env as string);
+      return published.env as string;
+    };
+    const active = await publish("active", "bee-active");
+    const archived = await publish("archived", "bee-archived");
+    const unresolved = await publish("unresolved", "bee-elsewhere");
+    const recent = await publish("recent", "bee-elsewhere");
+    const held = await publish("held", "bee-archived");
+    const age = async (env: string, days: number) => {
       const file = path.join(state, "envs", `${env}.json`);
       const stored = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
-      await writeFile(file, JSON.stringify({ ...stored, expires_at: new Date(Date.now() - 30 * 86_400_000).toISOString() }));
-    }
-    const lookupDir = await tempDir("proof-lookup");
-    vi.stubEnv("NECTAR_PROOF_LOOKUP", await fakeExecutable(lookupDir, "lookup", `input=$(cat); case "$input" in *held*) echo '{"state":"waiting"}';; *) exit 1;; esac`));
-    const report = await service.gc();
-    expect(report.transitions).toContainEqual({ env: stale.env, action: "reap" });
-    expect(report.skipped).toContainEqual({ env: held.env, reason: "proof waiting for Tormod; left alone" });
-    expect(existsSync(path.join(state, "envs", `${stale.env as string}.json`))).toBe(false);
-    expect(existsSync(path.join(state, "envs", `${held.env as string}.json`))).toBe(true);
+      await writeFile(file, JSON.stringify({ ...stored, publisher: { ...(stored.publisher as object), ...(env === unresolved || env === recent ? { node: "n-elsewhere" } : {}) }, expires_at: new Date(Date.now() - days * 86_400_000).toISOString() }));
+    };
+    await age(active, 40);
+    await age(archived, 20);
+    await age(unresolved, 31);
+    await age(recent, 20);
+    await age(held, 40);
+    const fakes = await tempDir("ttl-fakes");
+    await fakeExecutable(fakes, "hive", `echo '{"views":[{"bee":{"id":"bee-active","lifecycle":"active","archivedAt":null},"runtime":{"state":"stopped"}},{"bee":{"id":"bee-archived","lifecycle":"archived","archivedAt":1}}]}'`);
+    vi.stubEnv("PATH", `${fakes}${path.delimiter}${process.env.PATH ?? ""}`);
+    vi.stubEnv("NECTAR_PROOF_LOOKUP", await fakeExecutable(fakes, "lookup", `input=$(cat); case "$input" in *held*) echo '{"state":"waiting"}';; *) exit 1;; esac`));
+    const dry = await service.gc({ dryRun: true });
+    expect(dry.transitions).toEqual(expect.arrayContaining([{ env: archived, action: "reap" }, { env: unresolved, action: "reap" }]));
+    expect(dry.transitions.map((row) => row.env)).not.toContain(active);
+    expect(dry.transitions.map((row) => row.env)).not.toContain(recent);
+    await service.gc();
+    expect(existsSync(path.join(state, "envs", `${archived}.json`))).toBe(false);
+    expect(existsSync(path.join(state, "envs", `${unresolved}.json`))).toBe(false);
+    for (const kept of [active, recent, held]) expect(existsSync(path.join(state, "envs", `${kept}.json`))).toBe(true);
   });
 
   it("detects static sites only where no recipe applies, and honours --mode static, --name, and single files", async () => {
@@ -928,6 +958,7 @@ describe("lifecycle, doctor, and cross-machine command adapters", () => {
 
   it("expires, revives on the same URL, stops, cools, and trashes an env", async () => {
     const { service } = await harness();
+    await archiveFixtureOwner();
     const repo = await initGitRepo({
       "package.json": JSON.stringify({ name: "fixture-life", scripts: { dev: "node server.mjs" } }),
       "server.mjs": server,
@@ -965,6 +996,7 @@ describe("lifecycle, doctor, and cross-machine command adapters", () => {
 
   it("defaults to a 7 day TTL, lists the expiry, and keeps viewed envs through gc", async () => {
     const { service } = await harness();
+    await archiveFixtureOwner();
     const repo = await initGitRepo({
       "package.json": JSON.stringify({ name: "fixture-ttl", scripts: { dev: "node server.mjs" } }),
       "server.mjs": server,
@@ -1011,6 +1043,7 @@ describe("lifecycle, doctor, and cross-machine command adapters", () => {
 
   it("gc skips a busy env instead of aborting, and implicit touches keep the publish TTL", async () => {
     const { service } = await harness();
+    await archiveFixtureOwner();
     const repo = await initGitRepo({
       "package.json": JSON.stringify({ name: "fixture-busy", scripts: { dev: "node server.mjs" } }),
       "server.mjs": server,

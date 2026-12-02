@@ -5,7 +5,7 @@ import { upstreamOf, type Upstream } from "./proxy.js";
 import os from "node:os";
 import { availableMemory, previewMemoryAvailable, PREVIEW_MEMORY_BYTES } from "./capacity.js";
 import { previewProofState, PROOF_GRACE_MS } from "./proofs.js";
-import { ownerState, protectedPreview } from "./owner.js";
+import { hasOwnerIdentity, ownerLookup, ownerState, protectedPreview, type OwnerState } from "./owner.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -240,6 +240,12 @@ function meshWarning(outcome: ServeOutcome | undefined, fallback: string, offlin
 function movedWarning(previous: number | undefined, tailnetPort: number): string[] {
   if (previous === undefined) return [];
   return [`tailscale serve :${previous} now holds an entry Nectar did not create; left it alone and moved this env to :${tailnetPort}, so its mesh URL changed`];
+}
+
+const ABANDONED_PAST_TTL_MS = 30 * 24 * 60 * 60_000;
+
+function sleepable(record: EnvRecord): boolean {
+  return record.status === "serving" && (record.mode === "dev" || (record.mode === "web" && record.serve?.proxy_port !== undefined && !record.serve.cmd.includes("static-server.js")));
 }
 
 function claimOf(publisher: Publisher): { node: string | null; session: string | null } {
@@ -3489,7 +3495,7 @@ export class NectarService {
       const caller: Publisher = this.publisher ?? currentPublisher();
       const refusal = options.operator === true ? undefined : claimRefusal(record.publisher, caller);
       const operatorCaller = claimOf(caller).session === null;
-      const retiredFor = refusal !== undefined && operatorCaller && claimOf(record.publisher).session !== null && (await ownerState(record)) === "inactive" ? "publisher_inactive" : undefined;
+      const retiredFor = refusal === undefined || !operatorCaller ? undefined : !existsSync(record.worktree) ? "worktree_missing" : claimOf(record.publisher).session !== null && (await ownerState(record)) === "inactive" ? "publisher_inactive" : undefined;
       if (refusal !== undefined && retiredFor === undefined) {
         throw new NectarError("E_FORBIDDEN", `${env} was published by ${refusal}; only its publisher may unpublish it`, {
           rule: "not_publisher",
@@ -3769,7 +3775,7 @@ export class NectarService {
     const orphanReport = await this.sweepServeOrphans(config, options.dryRun === true);
     const report: Array<{ env: string; action: GcTransition }> = [];
     const skipped: Array<{ env: string; reason: string }> = [];
-    const owners = new Map<string, Promise<Awaited<ReturnType<typeof ownerState>>>>();
+    const ownerOf = ownerLookup();
     const daemonRunning = (await runningDaemonPid(this.paths)) !== undefined;
     for (const snapshot of await this.store.listEnvs()) {
       if (protectedPreview(snapshot)) continue;
@@ -3785,27 +3791,29 @@ export class NectarService {
         skipped.push({ env: snapshot.name, reason: "proof waiting for Tormod; left alone" });
         continue;
       }
-      let owner: Awaited<ReturnType<typeof ownerState>> | undefined;
+      let owner: OwnerState | undefined;
       if (snapshot.status === "serving" && proof.state === "unlinked") {
-        const key = JSON.stringify([snapshot.publisher.node_name, snapshot.publisher.hive_bee, snapshot.publisher.hive_session]);
-        let lookup = owners.get(key);
-        if (lookup === undefined) {
-          lookup = ownerState(snapshot);
-          owners.set(key, lookup);
-        }
-        owner = await lookup;
+        owner = await ownerOf(snapshot);
         if (owner === "unknown") {
           skipped.push({ env: snapshot.name, reason: "owner unresolved; left alone" });
           continue;
         }
       }
+      const ttlAction = gcTransition(snapshot, now, config.idle_stop_ms);
+      const ttlOwner = ttlAction !== undefined && ttlAction !== "idle-stop" && hasOwnerIdentity(snapshot) ? (owner ?? (await ownerOf(snapshot))) : undefined;
+      const pastTtl = (action: GcTransition | undefined, record: EnvRecord): GcTransition | undefined => {
+        if (action === undefined || action === "idle-stop" || !hasOwnerIdentity(record)) return action;
+        if (ttlOwner === "inactive") return action;
+        if (ttlOwner === "unknown" && proof.state === "unknown" && now.getTime() - Date.parse(record.expires_at) >= ABANDONED_PAST_TTL_MS) return "reap";
+        return sleepable(record) ? "idle-stop" : undefined;
+      };
       const transition = (record: EnvRecord): GcTransition | undefined => {
         if (protectedPreview(record)) return undefined;
         if (proof.state === "terminal") return record.proof_terminal_since !== undefined && now.getTime() - Date.parse(record.proof_terminal_since) >= PROOF_GRACE_MS ? "reap" : undefined;
         if (record.status === "serving" && owner === "inactive") {
           return record.owner_inactive_since !== undefined && now.getTime() - Date.parse(record.owner_inactive_since) >= 60 * 60_000 ? "reap" : undefined;
         }
-        const action = gcTransition(record, now, config.idle_stop_ms);
+        const action = pastTtl(gcTransition(record, now, config.idle_stop_ms), record);
         if (action === "idle-stop" && now.getTime() - (options.viewedAt?.get(record.name) ?? 0) < config.idle_stop_ms) return undefined;
         return action === "idle-stop" && record.mode === "web" && !daemonRunning ? undefined : action;
       };

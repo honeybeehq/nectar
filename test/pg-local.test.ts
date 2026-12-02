@@ -18,7 +18,7 @@ import {
 import { loadRecipe } from "../src/recipe.js";
 import { NectarService } from "../src/service.js";
 import type { PostgresDepRecipe } from "../src/types.js";
-import { fakeActiveOwner, fakeDocker, fakeExecutable, fakeTailscale, initGitRepo, tempDir } from "./helpers.js";
+import { archiveFixtureOwner, fakeActiveOwner, fakeDocker, fakeExecutable, fakeTailscale, initGitRepo, tempDir } from "./helpers.js";
 
 const services: Array<{ service: NectarService; envs: string[] }> = [];
 
@@ -267,6 +267,7 @@ describe("[deps] lifecycle with fake local postgres tools", () => {
 
   it("keeps the database on gc expire and drops it on gc cold", async () => {
     const { service, log } = await harness();
+    await archiveFixtureOwner();
     const repo = await localRepo(path.join(await tempDir("pg-seeds"), "seeds.log"));
     const published = await service.publish({ repo, ttl: "1h" });
     const env = published.env as string;

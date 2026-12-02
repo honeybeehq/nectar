@@ -113,7 +113,7 @@ try {
   assert.ok(ttl.skipped.some(s=>s.env===names[1] && s.reason.includes('waiting')));
   const remaining=await cli('ls');
   assert.deepEqual(remaining.envs.map(row=>row.name),[names[1]]);
-  console.log('PASS: terminal reaped after 24h; failed lookup kept within its TTL and reaped past it; waiting kept despite gone owner and expired TTL', JSON.stringify(remaining));
+  console.log('PASS: terminal reaped after 24h; failed lookup kept within its TTL and reaped past it once its owner is gone; waiting kept despite gone owner and expired TTL', JSON.stringify(remaining));
 } finally {
   for(const name of names) {
     try { await cli('rm',name,'--force'); } catch {}

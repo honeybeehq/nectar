@@ -80,6 +80,13 @@ export async function fakeActiveOwner(directory: string): Promise<void> {
   vi.stubEnv("HIVE_BEE", "fixture-active");
 }
 
+export async function archiveFixtureOwner(): Promise<void> {
+  const directory = await tempDir("archived-owner");
+  await fakeExecutable(directory, "hive", `echo '{"views":[{"bee":{"id":"fixture-active","lifecycle":"archived","archivedAt":1}}]}'`);
+  vi.stubEnv("PATH", `${directory}${path.delimiter}${process.env.PATH ?? ""}`);
+  vi.stubEnv("NECTAR_PROOF_LOOKUP", await fakeExecutable(directory, "proof-lookup", "exit 1"));
+}
+
 export async function fakeTailscale(directory: string): Promise<{ binary: string; log: string }> {
   const lookup = await fakeExecutable(directory, "proof-lookup", `cat > /dev/null; echo '{"state":"unlinked"}'`);
   vi.stubEnv("NECTAR_PROOF_LOOKUP", lookup);

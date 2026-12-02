@@ -7,7 +7,7 @@ import { composeSpec, depEnvironment, postgresDataMount, redactedDeps } from "..
 import { loadRecipe, seedScenario } from "../src/recipe.js";
 import { NectarService } from "../src/service.js";
 import type { PostgresDepRecipe } from "../src/types.js";
-import { fakeActiveOwner, fakeDocker, fakeExecutable, fakeTailscale, initGitRepo, tempDir, type FakeDockerState } from "./helpers.js";
+import { archiveFixtureOwner, fakeActiveOwner, fakeDocker, fakeExecutable, fakeTailscale, initGitRepo, tempDir, type FakeDockerState } from "./helpers.js";
 
 const services: Array<{ service: NectarService; envs: string[] }> = [];
 
@@ -229,6 +229,7 @@ describe("[deps] lifecycle with a fake docker", () => {
 
   it("stops containers on gc expire and removes them with their volume on gc cold", async () => {
     const { service, docker } = await harness();
+    await archiveFixtureOwner();
     const repo = await depsRepo(path.join(await tempDir("deps-seeds"), "seeds.log"));
     const published = await service.publish({ repo, ttl: "1h" });
     const env = published.env as string;
